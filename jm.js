@@ -7,7 +7,7 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.4.0"
+    version = "1.5.0"
 
     minAppVersion = "1.5.0"
 
@@ -28,6 +28,11 @@ class JM extends ComicSource {
     ];
 
     static imageUrl = "https://cdn-msp.jmapinodeudzn.net"
+    static apiDomains = JM.fallbackServers
+
+    imageHosts = {}
+    readingRoutes = new Map()
+    startupFinished = false
 
     static ua = "Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0.0.0 Mobile Safari/537.36"
 
@@ -36,20 +41,19 @@ class JM extends ComicSource {
     }
 
     get baseUrl() {
-        let index = parseInt(this.loadSetting('apiDomain')) - 1
-        return `https://${JM.apiDomains[index]}`
+        let choice = this.loadSetting('apiDomain')
+        let domain = choice === 'auto' ? this.loadData('preferredApiDomain') : JM.apiDomains[Number(choice) - 1]
+        return `https://${domain || JM.apiDomains[0]}`
     }
 
     get imageUrl() {
-        return JM.imageUrl
+        let choice = this.loadSetting('imageStream')
+        let host = choice === 'auto' ? this.loadData('preferredImageHost') : this.imageHosts[choice]
+        return host || JM.imageUrl
     }
 
     overwriteApiDomains(domains) {
         if (domains.length != 0) JM.apiDomains = domains
-    }
-
-    overwriteImgUrl(url) {
-        if (url.length != 0) JM.imageUrl = url
     }
 
     isNum(str) {
@@ -71,8 +75,8 @@ class JM extends ComicSource {
         }
     }
 
-    getApiHeaders(time) {
-        if (this.loadSetting("dailyCheckInTask")) {
+    getApiHeaders(time, checkIn = true) {
+        if (checkIn && this.loadSetting("dailyCheckInTask")) {
             this.dailyCheckIn(true)
         }
         const jmAuthKey = "18comicAPPContent"
@@ -108,17 +112,27 @@ class JM extends ComicSource {
         return `${this.imageUrl}/media/albums/${id}_3x4.jpg`
     }
 
-    getImageUrl(id, imageName) {
-        return `${this.imageUrl}/media/photos/${id}/${imageName}`
-    }
-
     getAvatarUrl(imageName) {
         return `${this.imageUrl}/media/users/${imageName}`
     }
 
     async init() {
-        if (this.loadSetting('refreshDomainsOnStart')) await this.refreshApiDomains(false)
-        this.refreshImgUrl(false)
+        // Venera can reload sources in the same JS engine.
+        const firstInit = !ComicSource.jmRoutesInitialized
+        ComicSource.jmRoutesInitialized = true
+        try {
+            this.domainRefresh = this.loadSetting('refreshDomainsOnStart') ? this.refreshApiDomains(false) : null
+            if (firstInit) await this.selectRoutes(false)
+            else await this.domainRefresh
+            let stream = this.loadSetting('imageStream')
+            if (stream !== 'auto' && !this.imageHosts[stream]) {
+                await this.refreshImgUrl(false)
+                return
+            }
+        } finally {
+            this.startupFinished = true
+        }
+        if (this.loadSetting('dailyCheckInTask')) await this.dailyCheckIn(true)
     }
 
     /**
@@ -132,20 +146,19 @@ class JM extends ComicSource {
         let message = ""
         let servers = []
         let domains = []
-        let res = null;
         try {
-            res = await fetch(url, { headers: this.baseHeaders });
-        } catch (error) {
-            res = null;
-        }
-        if (res && res.status === 200) {
-            let data = this.convertData(await res.text(), domainSecret)
-            let json = JSON.parse(data)
-            if (json["Server"]) {
-                title = "Update Success"
-                message = "\n"
-                servers = json["Server"].slice(0, 4)
+            let res = await this.probe(() => fetch(url, { headers: this.baseHeaders }), Date.now() + 3500)
+            if (res && res.status === 200) {
+                let data = this.convertData(await res.text(), domainSecret)
+                let list = JSON.parse(data).Server
+                if (Array.isArray(list)) servers = list.filter(s => typeof s === 'string' && /^[a-z0-9.-]+$/i.test(s)).slice(0, 4)
             }
+        } catch (error) {
+            servers = []
+        }
+        if (servers.length) {
+            title = "Update Success"
+            message = "\n"
         }
         if (servers.length === 0) {
             title = "Update Failed"
@@ -163,7 +176,7 @@ class JM extends ComicSource {
                 [
                     {
                         text: "Cancel",
-                        callback: () => {}
+                        callback: () => { }
                     },
                     {
                         text: "Apply",
@@ -185,15 +198,143 @@ class JM extends ComicSource {
      */
     async refreshImgUrl(showMessage) {
         let index = this.loadSetting('imageStream')
-        let res = await this.get(
-            `${this.baseUrl}/setting?app_img_shunt=${index}&express=`
-        )
-        let setting = JSON.parse(res)
-        if (setting["img_host"]) {
+        if (index === 'auto') return
+        this.requestedImageStream = index
+        let host = await this.probe(() => this.streamHost(this.baseUrl, index, true), Date.now() + 3500)
+        if (host && this.loadSetting('imageStream') === index) {
+            this.imageHosts[index] = host
             if (showMessage) {
-                UI.showMessage(`Image Stream ${index}:\n${setting["img_host"]}`)
+                UI.showMessage(`Image Stream ${index}:\n${host}`)
             }
-            this.overwriteImgUrl(setting["img_host"])
+        }
+    }
+
+    async streamHost(api, index, checkIn = false) {
+        let data = JSON.parse(await this.get(`${api}/setting?app_img_shunt=${index}&express=`, checkIn))
+        if (typeof data.img_host !== 'string' || !/^https?:\/\/[a-z0-9.-]+(?::\d+)?\/?$/i.test(data.img_host)) {
+            throw 'Invalid image host'
+        }
+        return data.img_host.replace(/\/$/, '')
+    }
+
+    // Venera exposes a timer but no HTTP cancellation API. Late responses have no side effects.
+    async probe(request, deadline) {
+        let wait = Math.min(3500, deadline - Date.now())
+        if (wait <= 0) return null
+        let expires = Date.now() + wait
+        try {
+            let result = await Promise.race([request(), new Promise(resolve => setTimeout(() => resolve(null), wait))])
+            return Date.now() <= expires ? result : null
+        } catch (_) {
+            return null
+        }
+    }
+
+    async selectRoutes(showResult) {
+        if (!this.routeTest) {
+            if (showResult) this.readingRoutes.clear()
+            this.routeTest = this.measureRoutes().finally(() => { this.routeTest = null })
+        }
+        let lines = await this.routeTest
+        if (showResult) UI.showMessage(lines.join('\n') || this.translate('Both routes are set manually'))
+    }
+
+    async measureRoutes() {
+        await this.domainRefresh
+        let deadline = Date.now() + 16000
+        let apiChoice = this.loadSetting('apiDomain')
+        let imageChoice = this.loadSetting('imageStream')
+        let lines = []
+        if (apiChoice === 'auto') {
+            let results = await Promise.all([...new Set(JM.apiDomains)].map(domain => this.probe(async () => {
+                let start = Date.now()
+                let host = await this.streamHost(`https://${domain}`, imageChoice === 'auto' ? '1' : imageChoice)
+                return { domain, host, ms: Date.now() - start }
+            }, deadline)))
+            let best = results.filter(Boolean).sort((a, b) => a.ms - b.ms)[0]
+            if (ComicSource.sources[this.key] !== this) return []
+            if (this.loadSetting('apiDomain') === 'auto') {
+                if (best) {
+                    this.saveData('preferredApiDomain', best.domain)
+                    if (imageChoice !== 'auto') this.imageHosts[imageChoice] = best.host
+                }
+                lines.push(best ? `API · ${best.domain} · ${best.ms} ms` : `API · ${this.translate('Keeping current route')}`)
+            }
+        }
+        if (imageChoice === 'auto' && this.loadSetting('imageStream') === 'auto') {
+            let best = await this.measureImages(this.baseUrl, deadline)
+            if (ComicSource.sources[this.key] !== this) return []
+            if (this.loadSetting('imageStream') === 'auto') {
+                if (best) this.saveData('preferredImageHost', best.host)
+                let result = best ? `${best.index} · ${best.host} · ${Math.round(best.speed)} KiB/s` : this.translate('Keeping current route')
+                lines.push(`${this.translate('Image Stream')} · ${result}`)
+            }
+        }
+        return lines
+    }
+
+    async measureImages(api, deadline) {
+        // Use a cover currently listed by JM, so all hosts serve the same path.
+        let [sample, hosts] = await Promise.all([
+            this.probe(async () => {
+                let groups = JSON.parse(await this.get(`${api}/promote?page=0`, false))
+                for (let group of groups) {
+                    if (['library', 'novels'].includes(group.type)) continue
+                    let comic = group.content?.find(item => /^\d+$/.test(item.id))
+                    if (comic) return `/media/albums/${comic.id}_3x4.jpg`
+                }
+            }, deadline),
+            Promise.all(['1', '2', '3', '4'].map(index => this.probe(() => this.streamHost(api, index), deadline)))
+        ])
+        for (let i = 0; i < hosts.length; i++) {
+            if (hosts[i]) this.imageHosts[String(i + 1)] = hosts[i]
+        }
+        if (!sample) return null
+        let matches = new Map()
+        let pending = new Set()
+        for (let i = 0; i < hosts.length; i++) {
+            let host = hosts[i]
+            if (!host || hosts.indexOf(host) !== i) continue
+            // A timed-out transfer may still be running in the host.
+            if (pending.size >= 2) await this.probe(() => Promise.race(pending), deadline)
+            if (pending.size >= 2 || Date.now() >= deadline) break
+            let start = Date.now()
+            let download = Network.fetchBytes('GET', host + sample, {
+                ...this.getImgHeaders(), 'Accept': 'image/jpeg', 'Cache-Control': 'no-cache'
+            }, null).catch(() => null).finally(() => pending.delete(download))
+            pending.add(download)
+            let res = await this.probe(() => download, deadline)
+            let elapsed = Math.max(1, Date.now() - start)
+            if (!res || res.status !== 200 || !res.body) continue
+            let bytes = new Uint8Array(res.body)
+            let n = bytes.length
+            if (n < 4096 || bytes[0] !== 255 || bytes[1] !== 216 || bytes[n - 2] !== 255 || bytes[n - 1] !== 217) continue
+            let hash = Convert.hexEncode(Convert.md5(bytes.buffer))
+            let group = matches.get(hash) || []
+            group.push({ index: i + 1, host, speed: n * 1000 / (1024 * elapsed) })
+            matches.set(hash, group)
+        }
+        // Inconsistent copies with no clear consensus cannot determine a winner.
+        let groups = [...matches.values()].sort((a, b) => b.length - a.length)
+        if (!groups.length || groups[0].length === groups[1]?.length) return null
+        return groups[0].sort((a, b) => b.speed - a.speed)[0]
+    }
+
+    chapterRoute(comicId, imageUrl) {
+        let route = this.readingRoutes.get(comicId)
+        if (!route && (!this.startupFinished || this.routeTest)) {
+            let apiChoice = this.loadSetting('apiDomain')
+            let imageChoice = this.loadSetting('imageStream')
+            // The reader can resume with cached chapter URLs before calling loadEp.
+            let imageHost = imageUrl?.match(/^(https?:\/\/[^/]+)\/media\/photos\//i)?.[1]
+            if (apiChoice === 'auto' || imageChoice === 'auto') {
+                route = { api: this.baseUrl, image: imageHost || this.imageUrl, apiChoice, imageChoice }
+                this.readingRoutes.set(comicId, route)
+            }
+        }
+        return {
+            api: route && route.apiChoice === this.loadSetting('apiDomain') ? route.api : this.baseUrl,
+            image: route && route.imageChoice === this.loadSetting('imageStream') ? route.image : this.imageUrl
         }
     }
 
@@ -208,11 +349,11 @@ class JM extends ComicSource {
         let title = comic.name
         let description = comic.description ?? ""
         let cover = this.getCoverUrl(id)
-        let tags =[]
-        if(comic["category"]["title"]) {
+        let tags = []
+        if (comic["category"]["title"]) {
             tags.push(comic["category"]["title"])
         }
-        if(comic["category_sub"]["title"]) {
+        if (comic["category_sub"]["title"]) {
             tags.push(comic["category_sub"]["title"])
         }
         return new Comic({
@@ -231,7 +372,7 @@ class JM extends ComicSource {
      * @param secret {string}
      * @returns {string}
      */
-    convertData(input, secret) {  
+    convertData(input, secret) {
         let key = Convert.encodeUtf8(Convert.hexEncode(Convert.md5(Convert.encodeUtf8(secret))))
         let data = Convert.decodeBase64(input)
         let decrypted = Convert.decryptAesEcb(data, key)
@@ -241,7 +382,7 @@ class JM extends ComicSource {
             start++
         }
         let end = res.length - 1
-        while(end > start && res[end] !== '}' && res[end] !== ']') {
+        while (end > start && res[end] !== '}' && res[end] !== ']') {
             end--
         }
         return res.substring(start, end + 1)
@@ -252,15 +393,15 @@ class JM extends ComicSource {
      * @param url {string}
      * @returns {Promise<string>}
      */
-    async get(url) {
+    async get(url, checkIn = true) {
         let time = Math.floor(Date.now() / 1000)
         let kJmSecret = "185Hcomic3PAPP7R"
-        let res = await Network.get(url, this.getApiHeaders(time))
-        if(res.status !== 200) {
-            if(res.status === 401) {
+        let res = await Network.get(url, this.getApiHeaders(time, checkIn))
+        if (res.status !== 200) {
+            if (res.status === 401) {
                 let json = JSON.parse(res.body)
                 let message = json.errorMsg
-                if(message === "請先登入會員" && this.isLogged) {
+                if (message === "請先登入會員" && this.isLogged) {
                     throw 'Login expired'
                 }
                 throw message ?? 'Invalid Status Code: ' + res.status
@@ -269,7 +410,7 @@ class JM extends ComicSource {
         }
         let json = JSON.parse(res.body)
         let data = json.data
-        if(typeof data !== 'string') {
+        if (typeof data !== 'string') {
             throw 'Invalid Data'
         }
         return this.convertData(data, `${time}${kJmSecret}`)
@@ -282,11 +423,11 @@ class JM extends ComicSource {
             ...this.getApiHeaders(time),
             "Content-Type": "application/x-www-form-urlencoded"
         }, body)
-        if(res.status !== 200) {
-            if(res.status === 401) {
+        if (res.status !== 200) {
+            if (res.status === 401) {
                 let json = JSON.parse(res.body)
                 let message = json.errorMsg
-                if(message === "請先登入會員" && this.isLogged) {
+                if (message === "請先登入會員" && this.isLogged) {
                     throw 'Login expired'
                 }
                 throw message ?? 'Invalid Status Code: ' + res.status
@@ -295,7 +436,7 @@ class JM extends ComicSource {
         }
         let json = JSON.parse(res.body)
         let data = json.data
-        if(typeof data !== 'string') {
+        if (typeof data !== 'string') {
             throw 'Invalid Data'
         }
         return this.convertData(data, `${time}${kJmSecret}`)
@@ -397,7 +538,7 @@ class JM extends ComicSource {
                 let res = await this.get(`${this.baseUrl}/promote?page=0`)
                 let result = []
 
-                for(let e of JSON.parse(res)) {
+                for (let e of JSON.parse(res)) {
                     let title = e["title"]
                     let type = e.type
                     let id = e.id.toString()
@@ -601,9 +742,9 @@ class JM extends ComicSource {
                     {
                         label: "類型",
                         options: [
-                          "manga-日漫",
-                          "hanman-韓漫",
-                          "another-其他",
+                            "manga-日漫",
+                            "hanman-韓漫",
+                            "another-其他",
                         ]
                     }
                 ]
@@ -643,7 +784,7 @@ class JM extends ComicSource {
             keyword = encodeURIComponent(keyword)
             keyword = keyword.replace(/%20/g, '+')
             let url = `${this.baseUrl}/search?search_query=${keyword}&o=${options[0]}`
-            if(page > 1) {
+            if (page > 1) {
                 url += `&page=${page}`
             }
             let res = await this.get(url)
@@ -774,16 +915,16 @@ class JM extends ComicSource {
             let actors = data.actors ?? []
             let chapters = new Map()
             let series = (data.series ?? []).sort((a, b) => a.sort - b.sort)
-            for(let e of series) {
+            for (let e of series) {
                 let title = e.name ?? ''
                 title = title.trim()
-                if(title.length === 0) {
+                if (title.length === 0) {
                     title = `第${e["sort"]}話`
                 }
                 let id = e.id.toString()
                 chapters.set(id, title)
             }
-            if(chapters.size === 0) {
+            if (chapters.size === 0) {
                 chapters.set(id, '第1話')
             }
             let tags = data.tags ?? []
@@ -824,9 +965,15 @@ class JM extends ComicSource {
          * @returns {Promise<{images: string[]}>}
          */
         loadEp: async (comicId, epId) => {
-            let res = await this.get(`${this.baseUrl}/chapter?id=${epId}`);
+            // A select setting has no change callback. Resolve a newly fixed stream once.
+            let stream = this.loadSetting('imageStream')
+            if (this.startupFinished && stream !== 'auto' && !this.imageHosts[stream] && stream !== this.requestedImageStream) {
+                await this.refreshImgUrl(false)
+            }
+            let route = this.chapterRoute(comicId)
+            let res = await this.get(`${route.api}/chapter?id=${epId}`);
             let data = JSON.parse(res)
-            let images = data.images.map((e) => this.getImageUrl(epId, e))
+            let images = data.images.map((e) => `${route.image}/media/photos/${epId}/${e}`)
             return {
                 images: images
             }
@@ -839,6 +986,7 @@ class JM extends ComicSource {
          * @returns {{} | Promise<{}>}
          */
         onImageLoad: (url, comicId, epId) => {
+            if ((!this.startupFinished || this.routeTest) && !this.readingRoutes.has(comicId)) this.chapterRoute(comicId, url)
             const scrambleId = 220980
             let pictureName = "";
             for (let i = url.length - 1; i >= 0; i--) {
@@ -849,7 +997,7 @@ class JM extends ComicSource {
             }
             epId = Number(epId);
             let num = 0
-            if(epId < scrambleId) {
+            if (epId < scrambleId) {
                 num = 0
             } else if (epId < 268850) {
                 num = 10
@@ -858,7 +1006,7 @@ class JM extends ComicSource {
                 let bytes = Convert.encodeUtf8(str)
                 let hash = Convert.md5(bytes)
                 let hashStr = Convert.hexEncode(hash)
-                let charCode = hashStr.charCodeAt(hashStr.length-1)
+                let charCode = hashStr.charCodeAt(hashStr.length - 1)
                 let remainder = charCode % 8
                 num = remainder * 2 + 2
             } else {
@@ -866,7 +1014,7 @@ class JM extends ComicSource {
                 let bytes = Convert.encodeUtf8(str)
                 let hash = Convert.md5(bytes)
                 let hashStr = Convert.hexEncode(hash)
-                let charCode = hashStr.charCodeAt(hashStr.length-1)
+                let charCode = hashStr.charCodeAt(hashStr.length - 1)
                 let remainder = charCode % 10
                 num = remainder * 2 + 2
             }
@@ -1006,6 +1154,7 @@ class JM extends ComicSource {
             title: "Api Domain",
             type: "select",
             options: [
+                { value: 'auto', text: 'Automatic selection' },
                 {
                     value: '1',
                 },
@@ -1025,6 +1174,7 @@ class JM extends ComicSource {
             title: "Image Stream",
             type: "select",
             options: [
+                { value: 'auto', text: 'Automatic selection' },
                 {
                     value: '1',
                 },
@@ -1039,6 +1189,12 @@ class JM extends ComicSource {
                 },
             ],
             default: "1",
+        },
+        retestRoutes: {
+            title: "Retest and select routes",
+            type: "callback",
+            buttonText: "Retest",
+            callback: () => this.selectRoutes(true)
         },
         favoriteOrder: {
             title: "Favorite Order",
@@ -1071,6 +1227,11 @@ class JM extends ComicSource {
     // [Optional] translations for the strings in this config
     translation = {
         'zh_CN': {
+            'Automatic selection': '自动',
+            'Retest and select routes': '重新测速择优',
+            'Retest': '测速',
+            'Both routes are set manually': 'API 和图片分流均已手动固定',
+            'Keeping current route': '测速未选出可用线路，沿用当前线路',
             'Refresh Domain List': '刷新域名列表',
             'Refresh': '刷新',
             'Refresh Domain List on Startup': '启动时刷新域名列表',
@@ -1090,6 +1251,11 @@ class JM extends ComicSource {
             'View': '浏览量',
         },
         'zh_TW': {
+            'Automatic selection': '自動',
+            'Retest and select routes': '重新測速擇優',
+            'Retest': '測速',
+            'Both routes are set manually': 'API 和圖片分流均已手動固定',
+            'Keeping current route': '測速未選出可用線路，沿用目前線路',
             'Refresh Domain List': '刷新域名列表',
             'Refresh': '刷新',
             'Refresh Domain List on Startup': '啟動時刷新域名列表',
