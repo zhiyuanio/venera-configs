@@ -7,7 +7,7 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.5.0"
+    version = "1.5.1"
 
     minAppVersion = "1.5.0"
 
@@ -246,7 +246,8 @@ class JM extends ComicSource {
         let imageChoice = this.loadSetting('imageStream')
         let lines = []
         if (apiChoice === 'auto') {
-            let results = await Promise.all([...new Set(JM.apiDomains)].map(domain => this.probe(async () => {
+            let domains = JM.apiDomains
+            let results = await Promise.all([...new Set(domains)].map(domain => this.probe(async () => {
                 let start = Date.now()
                 let host = await this.streamHost(`https://${domain}`, imageChoice === 'auto' ? '1' : imageChoice)
                 return { domain, host, ms: Date.now() - start }
@@ -258,7 +259,8 @@ class JM extends ComicSource {
                     this.saveData('preferredApiDomain', best.domain)
                     if (imageChoice !== 'auto') this.imageHosts[imageChoice] = best.host
                 }
-                lines.push(best ? `API · ${best.domain} · ${best.ms} ms` : `API · ${this.translate('Keeping current route')}`)
+                let result = best ? `${domains.indexOf(best.domain) + 1} ${best.ms} ms` : this.translate('Keeping current route')
+                lines.push(`API - ${result}`)
             }
         }
         if (imageChoice === 'auto' && this.loadSetting('imageStream') === 'auto') {
@@ -266,8 +268,8 @@ class JM extends ComicSource {
             if (ComicSource.sources[this.key] !== this) return []
             if (this.loadSetting('imageStream') === 'auto') {
                 if (best) this.saveData('preferredImageHost', best.host)
-                let result = best ? `${best.index} · ${best.host} · ${Math.round(best.speed)} KiB/s` : this.translate('Keeping current route')
-                lines.push(`${this.translate('Image Stream')} · ${result}`)
+                let result = best ? `${best.index} ${Math.round(best.speed)} KiB/s` : this.translate('Keeping current route')
+                lines.push(`${this.translate('Image Stream')} - ${result}`)
             }
         }
         return lines
