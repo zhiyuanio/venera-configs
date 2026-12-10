@@ -7,7 +7,7 @@ class JM extends ComicSource {
     // unique id of the source
     key = "jm"
 
-    version = "1.5.1"
+    version = "1.5.2"
 
     minAppVersion = "1.5.0"
 
@@ -975,6 +975,9 @@ class JM extends ComicSource {
             let route = this.chapterRoute(comicId)
             let res = await this.get(`${route.api}/chapter?id=${epId}`);
             let data = JSON.parse(res)
+            if (!Array.isArray(data?.images) || data.images.length === 0) {
+                throw this.translate('No images returned for this chapter. Please retry.')
+            }
             let images = data.images.map((e) => `${route.image}/media/photos/${epId}/${e}`)
             return {
                 images: images
@@ -1229,6 +1232,7 @@ class JM extends ComicSource {
     // [Optional] translations for the strings in this config
     translation = {
         'zh_CN': {
+            'No images returned for this chapter. Please retry.': '本章未返回图片，请重试。',
             'Automatic selection': '自动',
             'Retest and select routes': '重新测速择优',
             'Retest': '测速',
@@ -1253,6 +1257,7 @@ class JM extends ComicSource {
             'View': '浏览量',
         },
         'zh_TW': {
+            'No images returned for this chapter. Please retry.': '本章未回傳圖片，請重試。',
             'Automatic selection': '自動',
             'Retest and select routes': '重新測速擇優',
             'Retest': '測速',
